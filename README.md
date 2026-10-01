@@ -6,9 +6,13 @@ Everything runs in the browser. Files are parsed locally and never uploaded anyw
 
 ## Run it
 
+On Windows, double-click **`start.bat`**. It installs dependencies on first run, starts the app and opens it in your browser. Close the window to stop it.
+
+Or from a terminal:
+
 ```bash
 npm install
-npm run dev        # http://localhost:5173
+npm run dev        # http://localhost:5180 (fixed, so autosaved progress is always found)
 npm test           # unit tests (Vitest)
 npm run build      # static site in dist/
 ```
