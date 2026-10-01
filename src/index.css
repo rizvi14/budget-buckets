@@ -1,0 +1,29 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light dark;
+}
+
+body {
+  @apply bg-zinc-50 text-zinc-900 antialiased dark:bg-zinc-950 dark:text-zinc-100;
+}
+
+/* Ring that pulses out from a bucket card when its total changes. */
+@keyframes flash {
+  from { box-shadow: 0 0 0 0 var(--flash-color); }
+  to { box-shadow: 0 0 0 12px transparent; }
+}
+
+.flash {
+  --flash-color: rgb(16 185 129 / 0.55);
+  animation: flash 700ms ease-out;
+}
+
+.flash-bad {
+  --flash-color: rgb(239 68 68 / 0.55);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .flash { animation: none; }
+  *, *::before, *::after { transition-duration: 0ms !important; }
+}
