@@ -1,28 +1,65 @@
-import { useEffect, useMemo, useReducer, useRef, useState } from 'react'
-import { DndContext, DragOverlay, MouseSensor, pointerWithin, TouchSensor, useSensor, useSensors } from '@dnd-kit/core'
-import BucketGrid from './components/BucketGrid.jsx'
+import { useEffect, useMemo, useReducer, useState } from 'react'
 import Header from './components/Header.jsx'
+import HistoryView from './components/HistoryView.jsx'
 import MappingDialog from './components/MappingDialog.jsx'
-import SummaryBar from './components/SummaryBar.jsx'
-import TransactionList from './components/TransactionList.jsx'
-import TransactionRow, { DragChip } from './components/TransactionRow.jsx'
-import { budgetCsv, downloadText, transactionsCsv } from './lib/exportCsv.js'
+import SetupView from './components/SetupView.jsx'
+import ShortcutsDialog from './components/ShortcutsDialog.jsx'
+import { Toast, useFilePicker, useToast } from './components/ui.jsx'
+import Workspace from './components/Workspace.jsx'
+import { useLibrary } from './hooks/useLibrary.js'
+import { downloadBackup, readBackupFile } from './lib/backup.js'
+import { allTransactionsCsv, budgetCsv, downloadText, historyCsv, transactionsCsv } from './lib/exportCsv.js'
 import { makeId } from './lib/id.js'
+import {
+  addMonth,
+  buildHistory,
+  createMonth,
+  isEmptyMonth,
+  mergeLibraries,
+  monthFromBudget,
+  monthName,
+  orderedMonths,
+  removeMonth,
+  updateMonth,
+} from './lib/library.js'
 import { defaultAssignments } from './lib/mapping.js'
 import { readTabularFile } from './lib/readFile.js'
 import { loadSampleSession } from './lib/sample.js'
-import { emptySelection, nextSelection } from './lib/selection.js'
-import { loadSession, saveSession } from './lib/storage.js'
-import { computeTotals, EXCLUDED, groupByPlace, UNASSIGNED } from './lib/totals.js'
+import { computeTotals, EXCLUDED, groupByPlace } from './lib/totals.js'
 import { filterAndSort } from './lib/transactions.js'
 import { emptySession, initHistory, sessionReducer } from './state/session.js'
 
 export default function App() {
-  const [history, dispatch] = useReducer(sessionReducer, null, () => initHistory(loadSession() ?? emptySession))
-  const session = history.present
-  const { buckets, transactions, assignments } = session
+  const { library, setLibrary, backup, restored } = useLibrary()
 
-  useEffect(() => saveSession(session), [session])
+  // A file dropped outside a drop zone would otherwise navigate the tab away from the app.
+  useEffect(() => {
+    const block = e => {
+      if (e.dataTransfer?.types?.includes('Files')) e.preventDefault()
+    }
+    window.addEventListener('dragover', block)
+    window.addEventListener('drop', block)
+    return () => {
+      window.removeEventListener('dragover', block)
+      window.removeEventListener('drop', block)
+    }
+  }, [])
+
+  if (!library) {
+    return <div className="grid min-h-screen place-items-center text-sm text-slate-500">Loading your months…</div>
+  }
+  return <Main library={library} setLibrary={setLibrary} backup={backup} restored={restored} />
+}
+
+function Main({ library, setLibrary, backup, restored }) {
+  const current = library.months[library.currentId]
+  const [history, dispatch] = useReducer(sessionReducer, current.session, initHistory)
+  const session = history.present
+
+  // Every edit to the open month is written back into the library (which autosaves and backs up).
+  useEffect(() => {
+    setLibrary(lib => (lib.months[lib.currentId]?.session === session ? lib : updateMonth(lib, lib.currentId, { session })))
+  }, [session, setLibrary])
 
   const totals = useMemo(() => computeTotals(session), [session])
   // Every place's transactions in date order, for the expanded bucket lists.
@@ -30,176 +67,47 @@ export default function App() {
     const groups = groupByPlace(session)
     return Object.fromEntries(Object.entries(groups).map(([place, list]) => [place, filterAndSort(list, '', 'date-asc')]))
   }, [session])
-  const txById = useMemo(() => new Map(transactions.map(t => [t.id, t])), [transactions])
 
-  const [query, setQuery] = useState('')
-  const [sort, setSort] = useState('date-asc')
-  const visible = useMemo(() => filterAndSort(places[UNASSIGNED], query, sort), [places, query, sort])
-  const visibleIds = useMemo(() => visible.map(t => t.id), [visible])
-
-  const [selection, setSelection] = useState(emptySelection)
-  const [focusId, setFocusId] = useState(null)
-  const [expandedId, setExpandedId] = useState(null)
-  const [newBucketId, setNewBucketId] = useState(null)
+  const [tab, setTab] = useState('sort')
   const [importing, setImporting] = useState(null)
   const [error, setError] = useState(null)
-  const [dragIds, setDragIds] = useState(null)
-  const searchRef = useRef(null)
+  const [showShortcuts, setShowShortcuts] = useState(false)
+  const [skippedBudgetFor, setSkippedBudgetFor] = useState(null)
+  const { toast, notify, close: closeToast } = useToast()
 
-  // Arrow keys walk whichever list holds the focused row: the expanded bucket, or the unaccounted list.
-  const expandedIds = expandedId ? (places[expandedId] ?? []).map(t => t.id) : []
-  const navIds = focusId && expandedIds.includes(focusId) ? expandedIds : visibleIds
-
-  function clearUi() {
-    setSelection(emptySelection)
-    setFocusId(null)
-    setExpandedId(null)
-    setQuery('')
-  }
-
-  const assign = (ids, target) => {
-    if (ids.length) dispatch({ type: 'assign', ids, target: target === UNASSIGNED ? null : target })
-  }
-
-  // ---- Selection ----
-
-  function clickRow(id, event, orderedIds) {
-    setSelection(s => nextSelection(s, id, orderedIds, { shift: event.shiftKey, toggle: event.ctrlKey || event.metaKey }))
-    setFocusId(id)
-  }
-
-  function moveFocus(step, extend) {
-    if (!navIds.length) return
-    const i = navIds.indexOf(focusId)
-    const next = i === -1 ? navIds[step > 0 ? 0 : navIds.length - 1] : navIds[Math.min(navIds.length - 1, Math.max(0, i + step))]
-    setFocusId(next)
-    setSelection(s =>
-      extend
-        ? nextSelection(s.anchor != null ? s : { ...s, anchor: focusId ?? next }, next, navIds, { shift: true })
-        : { ids: new Set([next]), anchor: next },
-    )
-  }
-
-  // Moves the selection (or the focused row) and puts the cursor on the next row,
-  // so pressing number keys in a row works through the list.
-  function keyboardAssign(target) {
-    const ids = selection.ids.size ? [...selection.ids] : focusId ? [focusId] : []
-    if (!ids.length) return
-    const listPlace = navIds === visibleIds ? null : expandedId
-    if ((target ?? null) === listPlace) return
-    const moving = new Set(ids)
-    const first = navIds.findIndex(id => moving.has(id))
-    const remaining = navIds.filter(id => !moving.has(id))
-    const next = first === -1 ? null : remaining[Math.min(first, remaining.length - 1)] ?? null
-    assign(ids, target)
-    setSelection(next ? { ids: new Set([next]), anchor: next } : emptySelection)
-    setFocusId(next)
-  }
-
-  // ---- Keyboard ----
-
-  const onKeyDown = useRef(null)
-  onKeyDown.current = e => {
-    if (importing) return
-    const el = e.target
-    const typing = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable
-    const mod = e.ctrlKey || e.metaKey
-    const key = e.key.toLowerCase()
-
-    if (mod && (key === 'z' || key === 'y')) {
-      if (typing) return
-      e.preventDefault()
-      dispatch({ type: key === 'y' || e.shiftKey ? 'redo' : 'undo' })
-      return
-    }
-    if (typing) {
-      if (e.key === 'Escape') el.blur()
-      return
-    }
-    if (el.tagName === 'BUTTON' && (e.key === ' ' || e.key === 'Enter')) return
-    if (mod && key === 'a') {
-      e.preventDefault()
-      setSelection({ ids: new Set(visibleIds), anchor: visibleIds[0] ?? null })
-      return
-    }
-    if (mod || e.altKey) return
-
-    if (e.key === 'Escape') setSelection(emptySelection)
-    else if (e.key === '/') {
-      e.preventDefault()
-      searchRef.current?.focus()
-    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      e.preventDefault()
-      moveFocus(e.key === 'ArrowDown' ? 1 : -1, e.shiftKey)
-    } else if (e.key === ' ') {
-      if (!focusId) return
-      e.preventDefault()
-      setSelection(s => nextSelection(s, focusId, navIds, { toggle: true }))
-    } else if (/^[1-9]$/.test(e.key)) {
-      const bucket = buckets[Number(e.key) - 1]
-      if (bucket) keyboardAssign(bucket.id)
-    } else if (e.key === '0' || key === 'x') {
-      keyboardAssign(EXCLUDED)
-    } else if (e.key === 'Delete' || e.key === 'Backspace') {
-      e.preventDefault()
-      keyboardAssign(null)
-    }
-  }
   useEffect(() => {
-    const handler = e => onKeyDown.current(e)
-    window.addEventListener('keydown', handler)
-    return () => window.removeEventListener('keydown', handler)
-  }, [])
+    if (restored) notify({ message: `Restored ${restored} month${restored === 1 ? '' : 's'} from the backups folder.` })
+  }, [restored, notify])
 
-  // ---- Drag and drop ----
+  // ---- Months ----
 
-  const sensors = useSensors(
-    useSensor(MouseSensor, { activationConstraint: { distance: 6 } }),
-    useSensor(TouchSensor, { activationConstraint: { delay: 180, tolerance: 6 } }),
-  )
-
-  function handleDragStart({ active }) {
-    if (selection.ids.has(active.id)) {
-      setDragIds([...selection.ids])
-    } else {
-      setSelection({ ids: new Set([active.id]), anchor: active.id })
-      setFocusId(active.id)
-      setDragIds([active.id])
-    }
+  function openMonth(lib, id) {
+    setLibrary({ ...lib, currentId: id })
+    dispatch({ type: 'reset', session: lib.months[id].session })
+    setImporting(null)
+    closeToast()
   }
 
-  function handleDragEnd({ over }) {
-    if (over && dragIds) {
-      assign(dragIds, over.id)
-      setSelection(emptySelection)
-    }
-    setDragIds(null)
+  function startMonth(month, message) {
+    openMonth(addMonth(library, month), month.id)
+    setTab('sort')
+    if (message) notify({ message })
   }
 
-  const dragSet = useMemo(() => new Set(dragIds ?? []), [dragIds])
-
-  const renderRows = list => {
-    if (!list?.length) return <p className="px-2 py-6 text-center text-sm text-zinc-500">Drop transactions here</p>
-    const orderedIds = list.map(t => t.id)
-    return (
-      <ul className="space-y-0.5 select-none">
-        {list.map(tx => (
-          <TransactionRow
-            key={tx.id}
-            tx={tx}
-            selected={selection.ids.has(tx.id)}
-            focused={focusId === tx.id}
-            dimmed={dragSet.has(tx.id)}
-            onClick={e => clickRow(tx.id, e, orderedIds)}
-          />
-        ))}
-      </ul>
-    )
+  const monthActions = {
+    onSwitch: id => id !== library.currentId && openMonth(library, id),
+    onNewFromBudget: () =>
+      startMonth(monthFromBudget(session), `New month started with ${session.buckets.length} buckets. Import its transactions next.`),
+    onNewBlank: () => startMonth(createMonth()),
+    onRename: name => setLibrary(lib => updateMonth(lib, lib.currentId, { name: name || null })),
+    onDelete: () => {
+      if (!confirm(`Delete ${monthName(current)}? Its budget, transactions and sorting are removed for good.`)) return
+      const next = removeMonth(library, current.id)
+      openMonth(next, next.currentId)
+    },
   }
 
-  // ---- Import, export, session ----
-
-  const hasData = buckets.length > 0 || transactions.length > 0
+  // ---- Import ----
 
   async function startImport(kind, file) {
     setError(null)
@@ -215,122 +123,166 @@ export default function App() {
   function confirmImport(result) {
     const { kind, fileName } = importing
     if (kind === 'budget') {
-      const hasBucketed = Object.values(assignments).some(where => where !== EXCLUDED)
-      if (
-        hasBucketed &&
-        !confirm('Replace the budget? Transactions stay in buckets whose names match the new file; the rest go back to unaccounted.')
-      )
-        return
+      const hasBucketed = Object.values(session.assignments).some(where => where !== EXCLUDED)
+      if (hasBucketed && !confirm('Replace the budget? Transactions stay in buckets whose names match the new file; the rest go back to unaccounted.')) return
       dispatch({ type: 'loadBudget', buckets: result.buckets, fileName })
+      notify({ message: `Imported ${result.buckets.length} buckets from ${fileName}.` })
     } else {
-      if (transactions.length && !confirm('Replace the transactions? This clears every assignment you have made.')) return
+      if (session.transactions.length && !confirm(`Replace this month’s ${session.transactions.length} transactions? This clears your sorting for this month.`)) return
       dispatch({
         type: 'loadTransactions',
         transactions: result.transactions,
         assignments: defaultAssignments(result.transactions, result.mapping.excludeCredits),
         fileName,
       })
+      notify({ message: `Imported ${result.transactions.length} transactions from ${fileName}.` })
     }
     setImporting(null)
-    clearUi()
+    setTab('sort')
   }
 
+  const [budgetPicker, pickBudget] = useFilePicker(file => startImport('budget', file))
+  const [transactionsPicker, pickTransactions] = useFilePicker(file => startImport('transactions', file))
+  const [backupPicker, pickBackup] = useFilePicker(restoreBackup, '.json,application/json')
+
   async function loadSample() {
-    if (hasData && !confirm('Replace the current session with the sample budget and transactions?')) return
     setError(null)
     try {
-      dispatch({ type: 'reset', session: await loadSampleSession() })
-      clearUi()
+      const sample = await loadSampleSession()
+      if (isEmptyMonth({ session })) {
+        dispatch({ type: 'reset', session: sample })
+        setLibrary(lib => updateMonth(lib, lib.currentId, { name: 'Sample data' }))
+        setTab('sort')
+      } else {
+        startMonth(createMonth(sample, 'Sample data'), 'Opened the sample data as its own month. Your other months are untouched.')
+      }
     } catch (err) {
       setError(err.message)
     }
   }
 
-  function resetSession() {
-    if (!confirm('Start over? This clears the budget, the transactions and every assignment.')) return
-    dispatch({ type: 'reset' })
-    clearUi()
+  function reuseBudget(month) {
+    const buckets = month.session.buckets.map(b => ({ ...b, id: makeId() }))
+    dispatch({ type: 'loadBudget', buckets, fileName: month.session.files.budget ?? `Budget from ${monthName(month)}` })
   }
 
-  function exportTransactions() {
-    const base = (session.files.transactions ?? 'transactions').replace(/\.[^.]+$/, '')
-    downloadText(`${base}-bucketed.csv`, transactionsCsv(session))
+  // ---- Backup ----
+
+  async function restoreBackup(file) {
+    setError(null)
+    try {
+      const incoming = await readBackupFile(file)
+      const { library: merged, added, updated } = mergeLibraries(library, incoming)
+      setLibrary(merged)
+      const open = merged.months[merged.currentId].session
+      if (open !== session) dispatch({ type: 'reset', session: open })
+      notify({
+        message: added || updated ? `Restored from ${file.name}: ${added} new month${added === 1 ? '' : 's'}, ${updated} updated.` : `Nothing new in ${file.name}; you already have all of it.`,
+      })
+    } catch (err) {
+      setError(err.message)
+    }
   }
 
-  function exportBudget() {
-    const base = (session.files.budget ?? 'budget').replace(/\.[^.]+$/, '')
-    downloadText(`${base}-summary.csv`, budgetCsv(session))
+  // ---- Export ----
+
+  const baseName = (name, fallback) => (name ?? fallback).replace(/\.[^.]+$/, '')
+  const slug = monthName(current).toLowerCase().replace(/[^a-z0-9]+/g, '-')
+
+  const actions = {
+    importBudget: pickBudget,
+    importTransactions: pickTransactions,
+    loadSample,
+    exportTransactions: () => downloadText(`${baseName(session.files.transactions, slug)}-bucketed.csv`, transactionsCsv(session)),
+    exportBudget: () => downloadText(`${slug}-budget-summary.csv`, budgetCsv(session)),
+    exportHistory: () => downloadText('budget-buckets-history.csv', historyCsv(buildHistory(library))),
+    exportAllTransactions: () => downloadText('budget-buckets-all-transactions.csv', allTransactionsCsv(library)),
+    downloadBackup: () => downloadBackup(library),
+    restoreBackup: pickBackup,
+    showShortcuts: () => setShowShortcuts(true),
+    clearMonth: () => {
+      if (!confirm(`Clear ${monthName(current)}? Its budget, transactions and sorting are removed; the month itself stays.`)) return
+      dispatch({ type: 'reset', session: emptySession })
+      setSkippedBudgetFor(null)
+    },
   }
 
-  function addBucket() {
-    const id = makeId()
-    dispatch({ type: 'addBucket', bucket: { id, name: 'New bucket', budget: 0 } })
-    setExpandedId(id)
-    setNewBucketId(id)
-  }
+  // ---- Render ----
+
+  const inSetup = session.transactions.length === 0 || (session.buckets.length === 0 && skippedBudgetFor !== current.id)
+  const reusable = orderedMonths(library).find(m => m.id !== current.id && m.session.buckets.length > 0)
 
   return (
-    <DndContext
-      sensors={sensors}
-      collisionDetection={pointerWithin}
-      onDragStart={handleDragStart}
-      onDragEnd={handleDragEnd}
-      onDragCancel={() => setDragIds(null)}
-    >
-      <div className="flex min-h-screen flex-col lg:h-screen">
-        <Header
-          session={session}
-          canUndo={history.past.length > 0}
-          canRedo={history.future.length > 0}
-          onUndo={() => dispatch({ type: 'undo' })}
-          onRedo={() => dispatch({ type: 'redo' })}
-          onImport={startImport}
-          onSample={loadSample}
-          onExportTransactions={exportTransactions}
-          onExportBudget={exportBudget}
-          onReset={resetSession}
-        />
-        {error && (
-          <div className="flex items-center justify-between gap-3 border-b border-red-200 bg-red-50 px-4 py-2 text-sm text-red-700 dark:border-red-900 dark:bg-red-950/50 dark:text-red-300">
-            <span>{error}</span>
-            <button type="button" className="font-medium underline-offset-2 hover:underline" onClick={() => setError(null)}>
-              Dismiss
-            </button>
-          </div>
-        )}
-        <SummaryBar totals={totals} hasTransactions={transactions.length > 0} />
-        <main className="grid flex-1 grid-cols-[minmax(0,1fr)] gap-4 p-4 lg:min-h-0 lg:grid-cols-[minmax(22rem,28rem)_1fr]">
-          <TransactionList
-            items={visible}
-            totals={totals}
-            hasTransactions={transactions.length > 0}
-            query={query}
-            onQuery={setQuery}
-            sort={sort}
-            onSort={setSort}
-            searchRef={searchRef}
-            renderRows={renderRows}
-            onImport={file => startImport('transactions', file)}
-            onSample={loadSample}
-          />
-          <BucketGrid
-            buckets={buckets}
-            totals={totals}
-            places={places}
-            expandedId={expandedId}
-            newBucketId={newBucketId}
-            onToggle={id => setExpandedId(current => (current === id ? null : id))}
-            renderRows={renderRows}
-            onAddBucket={addBucket}
-            onUpdateBucket={(id, patch) => dispatch({ type: 'updateBucket', id, patch })}
-            onDeleteBucket={id => dispatch({ type: 'deleteBucket', id })}
-            onImportBudget={file => startImport('budget', file)}
+    <div className="flex min-h-screen flex-col lg:h-screen">
+      <Header
+        library={library}
+        session={session}
+        tab={tab}
+        onTab={setTab}
+        canUndo={history.past.length > 0}
+        canRedo={history.future.length > 0}
+        onUndo={() => dispatch({ type: 'undo' })}
+        onRedo={() => dispatch({ type: 'redo' })}
+        backup={backup}
+        months={monthActions}
+        actions={actions}
+      />
+      {budgetPicker}
+      {transactionsPicker}
+      {backupPicker}
+
+      {error && (
+        <div className="flex items-center justify-between gap-3 border-b border-rose-200 bg-rose-50 px-4 py-2 text-sm text-rose-700 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-300">
+          <span className="min-w-0">{error}</span>
+          <button type="button" className="shrink-0 font-medium underline-offset-2 hover:underline" onClick={() => setError(null)}>
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {tab === 'history' ? (
+        <main className="flex-1 lg:min-h-0 lg:overflow-y-auto">
+          <HistoryView
+            library={library}
+            onOpenMonth={id => {
+              monthActions.onSwitch(id)
+              setTab('sort')
+            }}
+            onExportHistory={actions.exportHistory}
+            onExportAllTransactions={actions.exportAllTransactions}
           />
         </main>
-      </div>
-      <DragOverlay dropAnimation={null}>
-        {dragIds && <DragChip transactions={dragIds.map(id => txById.get(id)).filter(Boolean)} />}
-      </DragOverlay>
+      ) : inSetup ? (
+        <main className="flex-1 lg:min-h-0 lg:overflow-y-auto">
+          <SetupView
+            monthName={monthName(current)}
+            session={session}
+            budgetSkipped={skippedBudgetFor === current.id}
+            reusable={reusable && { name: monthName(reusable) }}
+            onBudgetFile={file => startImport('budget', file)}
+            onTransactionsFile={file => startImport('transactions', file)}
+            onReuseBudget={() => reuseBudget(reusable)}
+            onSkipBudget={() => setSkippedBudgetFor(current.id)}
+            onSample={loadSample}
+          />
+        </main>
+      ) : (
+        <main className="flex flex-1 flex-col lg:min-h-0">
+          <Workspace
+            key={current.id}
+            session={session}
+            dispatch={dispatch}
+            totals={totals}
+            places={places}
+            keyboardActive={!importing && !showShortcuts}
+            notify={notify}
+            onShowShortcuts={() => setShowShortcuts(true)}
+            onStartNextMonth={monthActions.onNewFromBudget}
+            onShowHistory={() => setTab('history')}
+          />
+        </main>
+      )}
+
       {importing && (
         <MappingDialog
           kind={importing.kind}
@@ -340,6 +292,8 @@ export default function App() {
           onConfirm={confirmImport}
         />
       )}
-    </DndContext>
+      {showShortcuts && <ShortcutsDialog onClose={() => setShowShortcuts(false)} />}
+      <Toast toast={toast} onClose={closeToast} />
+    </div>
   )
 }
